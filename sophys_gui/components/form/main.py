@@ -1,20 +1,41 @@
-import time
-import yaml
-import typing
-import qtawesome as qta
-import typesentry
+from collections.abc import Callable
 from math import floor
-from qtpy.QtCore import Qt
-from qtpy.QtWidgets import QDialog, QDialogButtonBox, QGridLayout, \
-    QComboBox, QGroupBox, QLineEdit, QLabel, QVBoxLayout, \
-    QApplication, QCompleter, QComboBox, QWidget, QPushButton
-from sophys_gui.functions import evaluateValue, getMotorInput, openYaml
-from ..input import SophysInputList, SophysInputDict, SophysSpinBox, \
-    SophysInputMotor, SophysComboBox
-from .metadata import SophysMetadataForm
-from .util import UNKNOWN_TYPES
+import time
+import typing
 
-NoneType = type(None)
+import qtawesome as qta
+from qtpy.QtCore import QEvent, Qt, Slot
+from qtpy.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QCompleter,
+    QDialog,
+    QDialogButtonBox,
+    QGridLayout,
+    QGroupBox,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+import typesentry
+
+from sophys_gui.server.model import ServerModel
+
+from ...functions import evaluateValue, read_yaml_file
+from ..input import (
+    SophysInputMotor,
+    SophysSpinBox,
+)
+from .metadata import SophysMetadataForm
+from .parameter_parsing import (
+    get_python_type_from_annotation,
+    get_widget_for_parameter,
+    is_iterable,
+    is_literal,
+    is_parameter_required,
+)
 
 
 class SophysForm(QDialog):
@@ -37,53 +58,55 @@ class SophysForm(QDialog):
             :align: center
 
     """
+
+    MAX_ROWS: int = 3
+    MAX_COLS: int = 3
+
     def __init__(
-            self, model, modalMode, allowedParameters, allowedNames, yml_file_path = None, hasEnv=True, metadata_updater="",
-            form_gui_widget = "", max_rows = 3, max_cols = 3, showOnlyInputs = False, readingOrder="up_down"):
+        self,
+        model: ServerModel,
+        modal_mode: typing.Literal["add_plan", "add_instruction", "copy", "edit"],
+        allowed_parameters_getter: Callable[[str], dict[str, typing.Any]],
+        allowed_names_getter: Callable[[], list[str]],
+        yml_file_path: str | None = None,
+        environment_is_created: bool = True,
+        metadata_updater: Callable[[str | None], str] | None = None,
+        reading_order: typing.Literal["up_down", "down_up"] = "up_down",
+    ):
         super().__init__()
+
+        self._item_type = "instruction" if "instruction" in modal_mode else "plan"
 
         self._md_inline_widget = None
         self.md_widget = None
 
-        self.yml_file_path = yml_file_path
-        self.readingOrder = readingOrder
-        self.showOnlyInputs = showOnlyInputs
-        self.max_rows = max_rows
-        self.max_cols = max_cols
-        self.form_gui_widget = form_gui_widget
-        self.allowedParameters = allowedParameters
-        self.allowedNames = allowedNames
-        self.inputWidgets = {}
+        self.parameter_input_widgets = {}
+        self.plan_description_label = QLabel()
+
         self.model = model
-        self.modalMode = modalMode
-        self.hasEnv = hasEnv
-        self.plan_description = None
-        self.autosave_metadata = None
+        self.modal_mode = modal_mode
+
+        self.allowed_parameters_getter = allowed_parameters_getter
+        self.allowed_names_getter = allowed_names_getter
+
+        self.yml_file_path = yml_file_path
+        self._custom_configuration = read_yaml_file(self.yml_file_path)
+
+        self.environment_is_created = environment_is_created
+
+        self.autosave_metadata_form: SophysMetadataForm | None = None
         self.global_metadata_updater = metadata_updater
-        self.itemType = "instruction" if "instruction" in modalMode else "plan"
-        self.config = openYaml(self.yml_file_path)
-        self.setupUi()
 
-    def accept(self):
-        if len(self.form_gui_widget) == 0:
-            super().accept()
+        self.reading_order = reading_order
 
-    def keyPressEvent(self: QDialog, event: object) -> None:
-        """
-            Override close dialog on pressing the Enter key.
-        """
-        if event.key() == Qt.Key_Enter or event.key() == Qt.Key_Return:
+        self._setup_ui()
+
+    def keyPressEvent(self: QDialog, event: QEvent) -> None:  # noqa: N802
+        """Override close dialog on pressing the Enter key."""
+        if event.key() in {Qt.Key_Enter, Qt.Key_Return}:
             event.accept()
         else:
-            super(SophysForm, self).keyPressEvent(event)
-
-    def selectedItemMetadata(self):
-        """
-            Get the item metadata if it already exists.
-        """
-        selectedItem = self.model._selected_queue_item_uids
-        itemPos = self.model.queue_item_uid_to_pos(selectedItem[0])
-        return self.model._plan_queue_items[itemPos]
+            super().keyPressEvent(event)
 
     def getHasParameters(self, value):
         """
@@ -154,22 +177,21 @@ class SophysForm(QDialog):
             "args": []
         }
         isValid = True
-        for key, inputWid in self.inputWidgets.items():
-            strType = str(inputWid["type"])
-            isLiteral = "Literal" in strType
-            isIterable = any([item in strType.lower() for item in ["Sequence", "Iterable", "list", "object"]]) or isinstance(inputWid["type"], list)
-            isRequired = inputWid["required"]
-            value = self.handleSingleListValue(inputWid, key)
+        for key, input_widget in self.parameter_input_widgets.items():
+            parameter_type = input_widget["type"]
+            is_required = input_widget["required"]
+
+            value = self.handleSingleListValue(input_widget, key)
             hasParam = self.getHasParameters(value)
             if hasParam:
-                if not isinstance(inputWid["widget"], QLineEdit):
+                if not isinstance(input_widget["widget"], QLineEdit):
                     value = evaluateValue(value)
-                if isLiteral and not isIterable:
+                if is_literal(parameter_type) and not is_iterable(parameter_type):
                     value = str(value)
-                validParam = self.verifyValueType(value, inputWid["type"])
+                validParam = self.verifyValueType(value, parameter_type)
                 if validParam:
-                    isDetectors = inputWid["kind"] == "POSITIONAL_ONLY"
-                    isMotors = inputWid["kind"] == "VAR_POSITIONAL"
+                    isDetectors = input_widget["kind"] == "POSITIONAL_ONLY"
+                    isMotors = input_widget["kind"] == "VAR_POSITIONAL"
                     if isMotors:
                         inputValues["args"].extend(value)
                     elif isDetectors:
@@ -179,14 +201,14 @@ class SophysForm(QDialog):
                 else:
                     isValid = False
                     exception = "001: Invalid Input type!!"
-            elif isRequired:
+            elif is_required:
                 isValid = False
                 exception = "002: Missing required fields!!"
-            if key == "md" and self.autosave_metadata != None:
+            if key == "md" and self.autosave_metadata_form is not None:
                 if not hasParam:
                     inputValues["kwargs"]["md"] = {}
-                inputValues["kwargs"]["md"].update(self.autosave_metadata.getValues())
-                self.global_metadata_updater(self.autosave_metadata.getValues())
+                inputValues["kwargs"]["md"].update(self.autosave_metadata_form.getValues())
+                self.global_metadata_updater(self.autosave_metadata_form.getValues())
         if not isValid:
             raise Exception(exception)
         return inputValues
@@ -196,15 +218,15 @@ class SophysForm(QDialog):
             Format item metadata dictionary.
         """
         metadata = {
-            "item_type": self.itemType,
-            "name": self.chosenItem,
+            "item_type": self._item_type,
+            "name": self._selected_item_name,
             "user": self.model._user_name,
             "user_group": self.model._user_group
         }
         metadata = metadata | itemParameters
-        hasUid = "edit" in self.modalMode
+        hasUid = "edit" in self.modal_mode
         if hasUid:
-            metadata["item_uid"] = self.selectedItemMetadata()["item_uid"]
+            metadata["item_uid"] = self._get_current_item_queue_information()["item_uid"]
         return metadata
 
     def addItemToQueue(self, params=None):
@@ -213,7 +235,7 @@ class SophysForm(QDialog):
         """
         itemParameters = self.getItemParameters()
         item = self.getItemMetadata(itemParameters)
-        isItemUpdate = "edit" in self.modalMode
+        isItemUpdate = "edit" in self.modal_mode
         if isItemUpdate:
             self.model.queue_item_update(item=item)
         else:
@@ -230,7 +252,7 @@ class SophysForm(QDialog):
         """
             Execute only the created plan or instruction in this exact instant.
         """
-        if self.chosenItem != "queue_stop":
+        if self._selected_item_name != "queue_stop":
             self.addStopItem()
         self.addItemToQueue({"pos": "front"})
         self.model.queue_start()
@@ -239,465 +261,354 @@ class SophysForm(QDialog):
         """
             Create the form dialog buttons.
         """
-        self.btns = QDialogButtonBox()
-        if hasAddItemBtn:
-            self.btns = QDialogButtonBox(
-                QDialogButtonBox.Save | QDialogButtonBox.Cancel
-            )
-        if "add" in self.modalMode:
+
+        return self.btns
+
+    def _setup_ui(self):
+        self.setMaximumSize(1500, 1000)
+        self.setWindowFlags(Qt.WindowStaysOnTopHint)
+
+        self.group = QGroupBox()
+        self.parameters_layout = QGridLayout()
+        _layout = QVBoxLayout(self)
+
+        if "add" in self.modal_mode:
+            item_combobox, current_item = self._create_plan_header()
+            _layout.addWidget(item_combobox)
+        else:
+            current_item = self._get_current_item_queue_information()["name"]
+        self._change_current_item(current_item)
+
+        _layout.addLayout(self.parameters_layout)
+
+        self.btns = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        if "add" in self.modal_mode:
             btn = self.btns.addButton("Execute", QDialogButtonBox.ActionRole)
             btn.setIcon(qta.icon("fa5s.play"))
-            btn.setEnabled(self.hasEnv)
+            btn.setEnabled(self.environment_is_created)
             btn.clicked.connect(self.immediateExecution)
         self.btns.accepted.connect(self.addItemToQueue)
         self.btns.rejected.connect(self.reject)
 
-        return self.btns
+        _layout.addWidget(self.btns)
 
-    def setWidgetValue(self, inputWid, item, isStr):
-        """
-            Set the widget value if it already has one.
-        """
-        if isinstance(inputWid, QComboBox):
-            inputWid.setCurrentText(str(item))
-        elif isStr:
-            inputWid.setText(str(item))
-        else:
-            inputWid.setValue(item)
+        app = QApplication.instance()
+        app.createPopup(self)
 
-    def addDefaultValues(self, paramMeta, inputWid):
-        """
-            Set the widget default value if it has one.
-        """
-        placeHolderType = any([isinstance(inputWid, widType) for widType in [QLineEdit, SophysSpinBox]])
-        if placeHolderType:
-            default = ""
-            if isinstance(inputWid, SophysSpinBox):
-                default = 0
-            if "default" in paramMeta:
-                default = paramMeta["default"]
-            inputWid.setPlaceholderText(default)
-        elif isinstance(inputWid, QComboBox):
-            if "default" in paramMeta:
-                inputWid.setCurrentText(paramMeta["default"])
-
-    def handleArgsParam(self, argsParams, paramName):
-        """
-            Format the Args list parameter into the "Detectors" and "Motors" input widgets.
-        """
-        item = None
-        isDetectors = paramName == "detectors"
-        isMotors = paramName == "args"
-        if isDetectors:
-            item = argsParams[0]
-        elif isMotors:
-            argsParams = argsParams.copy()
-            if isinstance(argsParams[0], list):
-                argsParams.pop(0)
-            item = argsParams
-        return item
-
-    def handleModalMode(self, inputWid, paramMeta, isStr):
-        """
-        Handle default or existing values when opening the form.
-        """
-        self.addDefaultValues(paramMeta, inputWid)
-
-        isNotAdd = "add" not in self.modalMode
-        if isNotAdd:
-            paramName = paramMeta["name"]
-            metadata = self.selectedItemMetadata()
-            hasKwargs = "kwargs" in metadata
-            hasArgs = "args" in metadata
-            item = None
-            if hasKwargs:
-                kwargsParams = metadata["kwargs"]
-                if paramName in kwargsParams:
-                    item = kwargsParams[paramName]
-            if hasArgs and (item == None):
-                item = self.handleArgsParam(metadata["args"], paramName)
-            if (item != None):
-                self.setWidgetValue(inputWid, item, isStr)
-
-    def getIterableInput(self, paramMeta, inputType, isGrouped=False):
-        """
-            Handle iterable inputs with pre existing options.
-        """
-        if "motor" in paramMeta["name"]:
-            inputType = "__MOVABLE__"
-        return SophysInputList(self.model, inputType, not isGrouped)
-
-    def getInputTooltip(self, param):
-        """
-            Get the parameter description for the input tooltip.
-        """
-        hasDescription = "description" in param
-        if hasDescription:
-            description = param["description"]
-            try:
-                extraIdx = description.index("-.-")
-                description = description[:extraIdx]
-            except Exception:
-                pass
-            return description
-        return ""
-
-    def getInputWidget(self, paramMeta, paramType, isRequired):
-        """
-            Get the parameter widget based on its types.
-        """
-        strType = str(paramType)
-        isDevice = any([item in strType for item in ["__MOVABLE__", "__READABLE__", "__FLYABLE__"]])
-        isNumber = any([item in strType for item in ["int", "float"]])
-        isIterable = any([item in strType for item in ["Sequence", "Iterable", "list", "object"]])
-        isBool = "bool" in strType
-        isLiteral = "Literal" in strType
-        isArgs = "-.-" in paramMeta["description"] if "description" in paramMeta else False
-        isDict  = "dict" in strType
-        isStr = "str" in strType
-        if isDict:
-            inputWid = SophysInputDict()
-            if paramMeta["name"] == "md":
-                self.md_widget = inputWid
-        elif isArgs:
-            inputWid = SophysInputMotor(self.model, paramMeta, self.getIterableInput)
-            isStr = False
-        elif isIterable and not isBool:
-            inputWid = self.getIterableInput(paramMeta, paramType)
-        elif isDevice or isLiteral or isBool:
-            inputWid = SophysComboBox(self.model, paramType)
-        elif isNumber:
-            numericType = "int" if "int" in paramType else "float"
-            inputWid = SophysSpinBox(numericType, isRequired)
-            inputWid.setMaximumHeight(50)
-        else:
-            isStr = True
-            inputWid = QLineEdit()
-        self.handleModalMode(inputWid, paramMeta, isStr)
-        if not isArgs:
-            tooltipMsg = self.getInputTooltip(paramMeta)
-            inputWid.setToolTip(tooltipMsg)
-        return inputWid
-
-    def getIsRequired(self, paramMeta, varType):
-        """
-            Get if input is required.
-        """
-        hasDefaultValue = "default" in paramMeta
-        return not (hasDefaultValue or "Optional" in varType)
-
-    def replaceUnknownTypes(self, varType):
-        """
-            Replace bluesky types for python types in order for the
-            type check to work.
-        """
-        for keyType, replaceType in UNKNOWN_TYPES.items():
-            varType = varType.replace(keyType, replaceType)
-        return varType
-
-    def convertTypeToPythonType(self, varType):
-        varType = self.replaceUnknownTypes(varType)
-        return eval(varType) if varType != "" else object
-
-    def getParamPythonType(self, paramMeta):
-        """
-            Convert a string or an array to a python variable type.
-        """
-        isArgs = "-.-" in paramMeta["description"] if "description" in paramMeta else False
-        if isArgs:
-            motorTyping = getMotorInput(paramMeta).replace("\"", "'").replace("',", "|")
-            motorArray = motorTyping.split(";")
-            motorTypes = motorArray[2].split(",")
-            arrayType = []
-            for strType in motorTypes:
-                strType = strType.replace("|", "',")
-                arrayType.append(self.convertTypeToPythonType(strType))
-            return arrayType
-        hasAnnotation = "annotation" in paramMeta
-        varType = paramMeta["annotation"]["type"] if hasAnnotation else ""
-        return varType
-
-    def getInputTitle(self, title, isRequired):
-        """
-            Create the input title widget.
-        """
-        reqText = " (required)" if isRequired else ""
-        lbl = QLabel(title + reqText)
-        lbl.setMaximumHeight(50)
-        lbl.setAlignment(Qt.AlignCenter)
-        return lbl
-
-    def changeParamTitle(self, title):
-
-        if self.yml_file_path:
-            plan_config = self.config.get(self.chosenItem)
-
-            if plan_config:
-                param_names = plan_config.get("param_names", {})
-                if isinstance(param_names, dict) and any(isinstance(v, dict) for v in param_names.values()):
-                    title_dict = param_names.get(self.group_name)
-                    display_title = title_dict.get(title, title)
-
-                else:
-                    display_title = param_names.get(title, title)
-            else:
-                display_title = title
-        else:
-            display_title = title
-
-        return display_title
-
-    def addParameterInput(self, paramMeta, pos, glay):
-        """
-            Add one parameter input with its title.
-        """
-
-        paramType = self.getParamPythonType(paramMeta)
-        isRequired = self.getIsRequired(paramMeta, paramType)
-
-        title = paramMeta["name"]
-        inputWid = self.getInputWidget(paramMeta, paramType, isRequired)
-
-        if title == "md":
-            # Leave it for adding as the last parameter
-            self._md_inline_widget = inputWid
-        else:
-            display_title = self.changeParamTitle(title)
-
-            lbl = self.getInputTitle(display_title, isRequired)
-            glay.addWidget(lbl, *pos, 1, 1)
-            pos[0] += 1
-
-            glay.addWidget(inputWid, *pos, 1, 1)
-            pos[0] += 1
-
-        pythonType = self.getParamPythonType(paramMeta)
-        if isinstance(pythonType, str):
-            pythonType = self.convertTypeToPythonType(pythonType)
-        self.inputWidgets[title] = {
-            "widget": inputWid,
-            "required": isRequired,
-            "type": pythonType,
-            "kind": paramMeta["kind"]["name"]
-        }
-
-        return pos
-
-    def getNoParametersLabel(self):
-        """
-            Message shown if there are no allowed parameters.
-        """
-        noParamLbl = "There are no configurable parameters " \
-            f"for the choosen {self.itemType}."
-        return QLabel(noParamLbl)
-
-    def updateParametersLayout(self, newGroup):
-        """
-            Update the parameters input layout.
-        """
-        self.group.deleteLater()
-        self.parametersLayout.addWidget(newGroup)
-        self.group = newGroup
-
-    def addInputWidget(self, paramMeta, pos, glay):
-        pos = self.addParameterInput(paramMeta, pos, glay)
-        if self.readingOrder == "up_down":
-            if pos[0] >= self.max_rows*2:
-                pos[0] = 0
-                pos[1] += 2
-        else:
-            if pos[1] >= self.max_cols - 1:
-                pos[1] = 0
-                pos[0] += 1
-            else:
-                pos[1] += 1
-                pos[0] -= 2
-
-    def addParameters(self, parameters, glay):
-        self._md_inline_widget = None
-
-        pos = [0, 0]
-        for paramMeta in parameters:
-            self.addInputWidget(paramMeta, pos, glay)
-
-        # Add the 'md' parameter as the last widget on the layout
-        if self._md_inline_widget is not None:
-            display_title = self.changeParamTitle("md")
-            title_widget = self.getInputTitle(display_title, isRequired=False)
-
-            glay.addWidget(title_widget, pos[0], pos[1], 1, 1)
-            glay.addWidget(self._md_inline_widget, pos[0] + 1, pos[1], 2 * self.max_rows - pos[0] + 1, 1)
-
-    def changePlanName(self):
-
-        display_title = self.chosenItem
-
-        if self.yml_file_path:
-            display_title = self.config.get(self.chosenItem, {}).get("name", self.chosenItem)
-
-        return display_title
-
-    def groupBoxParameters(self, parameters, glay):
-
-        plan_config = self.config.get(self.chosenItem)
-
-        if  plan_config:
-            param_names = plan_config.get("param_names", {})
-
-            if isinstance(param_names, dict) and any(isinstance(v, dict) for v in param_names.values()):
-                pos_combo = [0,0]
-                for group_name, group_params in param_names.items():
-                    self.group_name = group_name
-                    groupBox = QGroupBox(self.group_name)
-                    gridLay = QGridLayout()
-                    groupBox.setLayout(gridLay)
-
-                    pos = [0, 0]
-                    for param_key, display_title in group_params.items():
-                        paramMeta = next((p for p in parameters if p["name"] == param_key), None)
-                        if paramMeta:
-                            self.addInputWidget(paramMeta, pos, gridLay)
-
-                    glay.addWidget(groupBox, *pos_combo, 1, 1)
-                    pos_combo[1] += 1
-                    if pos_combo[1] > 2:
-                        pos_combo[0] += 1
-                        pos_combo[1] = 0
-
-            else:
-                pos = [0, 0]
-                for param_key, display_title in param_names.items():
-                    paramMeta = next((p for p in parameters if p["name"] == param_key), None)
-                    if paramMeta:
-                        self.addInputWidget(paramMeta, pos, glay)
-        else:
-            self.addParameters(parameters, glay)
-
-    def changeCurrentItem(self, currentItem):
-        """
-            Update the current plan input parameters.
-        """
-        itemAllowedParams = None
-        retry_count = 0
-        while itemAllowedParams == None and retry_count <= 5:
-            itemAllowedParams = self.allowedParameters(name=currentItem)
-            time.sleep(0.2)
-            retry_count += 1
-        if retry_count > 5 and itemAllowedParams is None:
-            raise Exception()
-
-        self.chosenItem = itemAllowedParams["name"]
-        display_title = self.changePlanName()
-
-
-        if self.showOnlyInputs:
-            group = QWidget()
-        else:
-            group = QGroupBox()
-            group.setTitle(display_title)
-
-        glay = QGridLayout()
-        group.setLayout(glay)
-
-
-        if "description" in itemAllowedParams and self.plan_description != None:
-            self.plan_description.setText(itemAllowedParams["description"])
-
-        hasParameters = "parameters" in itemAllowedParams
-        if hasParameters:
-            parameters = itemAllowedParams["parameters"]
-            self.inputWidgets = {}
-
-            if self.yml_file_path:
-                self.groupBoxParameters(parameters, glay)
-            else:
-                self.addParameters(parameters, glay)
-        else:
-            glay.addWidget(self.getNoParametersLabel())
-
-        self.updateParametersLayout(group)
-
-    def openMetadataForm(self):
-        self.autosave_metadata = SophysMetadataForm(self.global_metadata_updater, self.md_widget)
-        self.autosave_metadata.exec()
-
-    def comboBoxPlanNames(self, combobox, allowedNames):
-
-        if self.yml_file_path:
-
-            for allowed_name in sorted(allowedNames):
-
-                display_name = self.config.get(allowed_name, {}).get("name", allowed_name)
-                combobox.addItem(display_name, allowed_name)
-        else:
-
-            for allowed_name in sorted(allowedNames):
-                combobox.addItem(allowed_name, allowed_name)
-
-    def getGeneralPlanData(self):
+    def _create_plan_header(self) -> tuple[QGroupBox, str]:
         """
             Create combobox for choosing the plan or instruction to add.
             Only appear when creating a new plan or instruction.
         """
         group = QGroupBox()
         group.setMaximumHeight(150)
-        glay = QGridLayout()
-        group.setLayout(glay)
-        group.setTitle(self.itemType)
+        group.setTitle(self._item_type)
 
-        combobox = QComboBox()
-        combobox.setEditable(True)
-        combobox.completer().setCompletionMode(QCompleter.PopupCompletion)
-        combobox.completer().setFilterMode(Qt.MatchContains)
-        combobox.setInsertPolicy(QComboBox.NoInsert)
-        allowedNames = self.allowedNames()
+        _layout = QGridLayout()
+        group.setLayout(_layout)
 
-        self.comboBoxPlanNames(combobox, allowedNames)
+        _item_selection_combobox = QComboBox()
+        _item_selection_combobox.setEditable(True)
+        _item_selection_combobox.completer().setCompletionMode(QCompleter.PopupCompletion)
+        _item_selection_combobox.completer().setFilterMode(Qt.MatchContains)
+        _item_selection_combobox.setInsertPolicy(QComboBox.NoInsert)
 
-        combobox.activated.connect(
-            lambda idx: self.changeCurrentItem(combobox.itemData(idx)))
+        self._add_allowed_names_to_combobox(_item_selection_combobox, self.allowed_names_getter())
 
-        currItem = combobox.currentData()
+        _item_selection_combobox.activated.connect(
+            lambda idx: self._change_current_item(_item_selection_combobox.itemData(idx)))
 
-        glay.addWidget(combobox, 0, 0, 1, 5)
+        _layout.addWidget(_item_selection_combobox, 0, 0, 1, 5)
+        _layout.addWidget(self.plan_description_label, 1, 0, 1, 4)
 
-        self.plan_description = QLabel()
-        glay.addWidget(self.plan_description, 1, 0, 1, 4)
-
-        if self.itemType == "plan" and self.global_metadata_updater != "":
+        if self._item_type == "plan" and self.global_metadata_updater is not None:
             metadata_btn = QPushButton("Metadata")
             metadata_btn.setIcon(qta.icon("fa5s.file-alt"))
-            metadata_btn.clicked.connect(self.openMetadataForm)
-            glay.addWidget(metadata_btn, 1, 4, 1, 1)
+            metadata_btn.clicked.connect(self._open_metadata_form)
+            _layout.addWidget(metadata_btn, 1, 4, 1, 1)
 
-        return group, currItem
+        current_item_name = _item_selection_combobox.currentData()
+        return group, current_item_name
 
-    def setupUi(self):
-        self.setMaximumSize(1500, 1000)
-        self.setWindowFlags(Qt.WindowStaysOnTopHint)
+    def _add_allowed_names_to_combobox(self, combobox: QComboBox, allowed_names: list[str]):
+        for allowed_name in sorted(allowed_names):
+            display_name = allowed_name
+            if self._custom_configuration is not None:
+                display_name = self._custom_configuration.get(allowed_name, {}).get("name", allowed_name)
 
-        if self.showOnlyInputs:
-            self.group = QWidget()
+            combobox.addItem(display_name, allowed_name)
+
+    @Slot(str)
+    def _change_current_item(self, current_item_name: str):
+        """Update the current plan input parameters."""
+        _allowed_parameters_for_item = None
+
+        retry_count = 0
+        while retry_count <= 5:
+            _allowed_parameters_for_item = self.allowed_parameters_getter(name=current_item_name)
+            if _allowed_parameters_for_item is not None:
+                break
+
+            time.sleep(0.2)
+
+            retry_count += 1
+
+        if _allowed_parameters_for_item is None:
+            raise Exception(f"Failed to retrieve allowed parameters for item '{current_item_name}'.")
+
+        self._selected_item_name = _allowed_parameters_for_item["name"]
+        display_title = self._transform_item_name_if_needed(self._selected_item_name)
+
+        group = QGroupBox()
+        group.setTitle(display_title)
+
+        _layout = QGridLayout()
+        group.setLayout(_layout)
+
+        if "description" in _allowed_parameters_for_item:
+            self.plan_description_label.setText(_allowed_parameters_for_item["description"])
+
+        if "parameters" in _allowed_parameters_for_item:
+            parameters: list[dict] = _allowed_parameters_for_item["parameters"]
+
+            self.parameter_input_widgets = {}
+
+            if self._custom_configuration is not None:
+                _configuration_for_plan = self._custom_configuration.get(self._selected_item_name)
+
+            self._add_parameters_to_layout(parameters, _configuration_for_plan, _layout)
         else:
-            self.group = QGroupBox()
-        self.parametersLayout = QGridLayout()
-        lay = QVBoxLayout(self)
+            _no_parameter_text = f"The selected item has no parameters (item type: {self._item_type})."
+            _layout.addWidget(QLabel(_no_parameter_text))
 
-        isAddition = "add" in self.modalMode
-        if len(self.form_gui_widget) > 0:
-            currItem = self.form_gui_widget
+        self._reset_parameters_layout(group)
+
+    @Slot()
+    def _open_metadata_form(self):
+        self.autosave_metadata_form = SophysMetadataForm(self.global_metadata_updater, self.md_widget)
+        self.autosave_metadata_form.exec()
+
+    def _reset_parameters_layout(self, new_layout):
+        """Update the parameters input layout."""
+        self.group.deleteLater()
+        self.parameters_layout.addWidget(new_layout)
+        self.group = new_layout
+
+    def _transform_item_name_if_needed(self, item_name: str) -> str:
+        display_title = item_name
+        if self._custom_configuration is not None:
+            display_title = self._custom_configuration.get(item_name, {}).get("name", item_name)
+
+        return display_title
+
+    def _transform_parameter_title_if_needed(self, title: str) -> str:
+        if self._custom_configuration is not None:
+            _item_configuration = self._custom_configuration.get(self._selected_item_name, None)
+            if _item_configuration is not None:
+                custom_parameter_names = _item_configuration.get("param_names", {})
+
+                _names_in_group = custom_parameter_names.get(self.group_name)
+                return _names_in_group.get(title, title)
+
+        return title
+
+    def _add_parameters_to_layout(self, parameters: list[dict], _layout: QGridLayout, configuration: dict | None = None):
+        def _find_parameter_with_name(name: str) -> dict:
+            return next(filter(lambda _d: _d["name"] == name, parameters))
+
+        self._md_inline_widget = None
+
+        parameter_display_names: dict[str, str | dict] = {}
+        if configuration is not None:
+            parameter_display_names = configuration.get("param_names", {})
+
+        if len(parameter_display_names) == 0:
+            parameter_display_names = {_p["name"]: _p["name"] for _p in parameters}
+
+        if all(isinstance(v, dict) for v in parameter_display_names.values()):
+            _group_positions = [0,0]
+            for group_name, group_parameters in parameter_display_names.items():
+                assert isinstance(group_parameters, dict)  # NOTE: Only to appease type-checking
+
+                self.group_name = group_name
+
+                _group_container = QGroupBox(self.group_name)
+                _group_layout = QGridLayout()
+                _group_container.setLayout(_group_layout)
+
+                _position_within_group = [0, 0]
+                for parameter_real_name, _ in group_parameters.items():
+                    parameter_information = _find_parameter_with_name(parameter_real_name)
+
+                    self._create_parameter_widget_with_layout(parameter_information, _position_within_group, _group_layout)
+
+                _layout.addWidget(_group_container, *_group_positions, 1, 1)
+
+                _group_positions[1] += 1
+                if _group_positions[1] > self.MAX_COLS - 1:
+                    _group_positions[0] += 1
+                    _group_positions[1] = 0
         else:
-            if isAddition:
-                itemCombbox, currItem = self.getGeneralPlanData()
-                lay.addWidget(itemCombbox)
+            _position_within_group = [0, 0]
+
+            for parameter_real_name, _ in parameter_display_names.items():
+                parameter_information = _find_parameter_with_name(parameter_real_name)
+
+                self._create_parameter_widget_with_layout(parameter_information, _position_within_group, _layout)
+
+            # Add the 'md' parameter as the last widget on the layout
+            if self._md_inline_widget is not None:
+                display_title = self._transform_parameter_title_if_needed("md")
+
+                _layout.addWidget(
+                    QLabel(display_title),
+                    _position_within_group[0],
+                    _position_within_group[1],
+                    1,
+                    1,
+                )
+                _layout.addWidget(
+                    self._md_inline_widget,
+                    _position_within_group[0] + 1,
+                    _position_within_group[1],
+                    2 * self.MAX_ROWS - _position_within_group[0] + 1,
+                    1,
+                )
+
+    def _create_parameter_widget_with_layout(self, parameter_information: dict, current_position: list[int], layout: QGridLayout):
+        self._create_parameter_widget(parameter_information, current_position, layout)
+
+        if self.reading_order == "up_down":
+            if current_position[0] >= 2 * self.MAX_ROWS:
+                current_position[0] = 0
+                current_position[1] += 2
+        else:
+            if current_position[1] >= self.MAX_ROWS - 1:
+                current_position[1] = 0
+                current_position[0] += 1
             else:
-                currItem = self.selectedItemMetadata()["name"]
+                current_position[1] += 1
+                current_position[0] -= 2
 
-        self.changeCurrentItem(currItem)
-        lay.addLayout(self.parametersLayout)
+    def _create_parameter_widget(self, parameter_information: dict, current_position: list[int], layout: QGridLayout):
+        title_widget, widget_type, widget_ctor_arguments = get_widget_for_parameter(
+            parameter_information["name"],
+            parameter_information,
+            run_engine_model=self.model,
+        )
+        widget = widget_type(**widget_ctor_arguments)
 
-        btns = self.getDialogBtns(len(self.form_gui_widget) == 0)
-        lay.addWidget(btns)
+        if widget_type is SophysSpinBox:
+            widget.setMaximumHeight(50)
+        if widget_type is not SophysInputMotor:
+            tooltip_message = self._get_tooltip_for_parameter(parameter_information)
+            widget.setToolTip(tooltip_message)
 
-        app = QApplication.instance()
-        app.createPopup(self)
+        if parameter_information["name"] == "md":
+            self.md_widget = widget
+
+        self._fill_existing_or_default_values(widget, parameter_information)
+
+        title = title_widget.text()
+        if title == "md":
+            # Leave it for adding as the last parameter
+            self._md_inline_widget = widget
+        else:
+            layout.addWidget(title_widget, *current_position, 1, 1)
+            current_position[0] += 1
+
+            stretch = 1 if widget is not self.md_widget else 6 - current_position[0]
+            layout.addWidget(widget, *current_position, stretch, 1)
+            current_position[0] += 1
+
+        input_type = get_python_type_from_annotation(parameter_information.get("annotation", {}).get("type", "typing.Any"))
+
+        self.parameter_input_widgets[title] = {
+            "widget": widget,
+            "required": is_parameter_required(parameter_information),
+            "type": input_type,
+            "kind": parameter_information["kind"]["name"]
+        }
+
+    def _get_tooltip_for_parameter(self, parameter_information: dict) -> str:
+        """
+            Get the parameter description for the input tooltip.
+        """
+        if "description" not in parameter_information:
+            return ""
+
+        description = parameter_information["description"]
+        try:
+            _extra_information_index = description.index("-.-")
+            description = description[:_extra_information_index]
+        except Exception:
+            pass
+
+        return description
+
+    def _fill_existing_or_default_values(self, parameter_widget: QWidget, parameter_information: dict):
+        """Handle default or existing values when opening the form."""
+        self._fill_default_values(parameter_widget, parameter_information)
+
+        if "add" in self.modal_mode:
+            return
+
+        parameter_name = parameter_information["name"]
+        current_item_queue_information = self._get_current_item_queue_information()
+
+        item = None
+        if "kwargs" in current_item_queue_information:
+            kwargs = current_item_queue_information["kwargs"]
+            if parameter_name in kwargs:
+                item = kwargs[parameter_name]
+        if "args" in current_item_queue_information and item is None:
+            item = self._get_varargs_parameter(current_item_queue_information["args"], parameter_name)
+
+        if item is not None:
+            self._set_widget_value(parameter_widget, item)
+
+    def _fill_default_values(self, parameter_widget: QWidget, parameter_information: dict):
+        """Set the widget default value if it has one."""
+
+        if isinstance(parameter_widget, (QLineEdit, SophysSpinBox)):
+            default = "" if isinstance(parameter_widget, QLineEdit) else 0
+            if "default" in parameter_information:
+                default = parameter_information["default"]
+
+            parameter_widget.setPlaceholderText(default)
+        elif isinstance(parameter_widget, QComboBox):
+            if "default" in parameter_information:
+                parameter_widget.setCurrentText(parameter_information["default"])
+
+    def _get_current_item_queue_information(self) -> dict:
+        """Get the item metadata if it already exists."""
+        _item_uid = self.model._selected_queue_item_uids[0]
+        _item_position_in_queue = self.model.queue_item_uid_to_pos(_item_uid)
+
+        return self.model._plan_queue_items[_item_position_in_queue]
+
+    def _get_varargs_parameter(self, varargs, parameter_name):
+        """
+            Format the '*args' list parameter into the "Detectors" and "Motors" input widgets.
+        """
+        item = None
+
+        if parameter_name == "detectors":
+            item = varargs[0]
+        elif parameter_name == "args":
+            varargs = varargs.copy()
+            if isinstance(varargs[0], list):
+                varargs.pop(0)
+            item = varargs
+
+        return item
+
+    def _set_widget_value(self, widget: QWidget, value: typing.Any):
+        """Set the widget value if it already has one."""
+        if isinstance(widget, QComboBox):
+            widget.setCurrentText(str(value))
+        elif hasattr(widget, "setText"):
+            widget.setText(str(value))
+        else:
+            widget.setValue(value)
+
