@@ -3,7 +3,7 @@ from qtpy.QtCore import Qt
 from qtpy.QtWidgets import QWidget, QGridLayout, \
     QLabel, QGroupBox, QHBoxLayout, QSizePolicy
 from sophys_gui.functions import getHeader, createSingleBtn, \
-    addArgsToKwargs, openYaml
+    addArgsToKwargs, read_yaml_file
 from ..led import SophysLed
 from .util import CONTROL_BTNS
 from .progress import ProgressBar
@@ -29,7 +29,7 @@ class SophysRunningItem(QWidget):
         self.group = QGroupBox()
         self.runEngine = model.run_engine
         self.yml_file_path = yml_file_path
-        self.config = openYaml(self.yml_file_path)
+        self.config = read_yaml_file(self.yml_file_path)
         self._setupUi(loginChanged, kafka_bootstrap, kafka_topic)
 
     def createBtns(self, glay, loginChanged):
@@ -56,13 +56,13 @@ class SophysRunningItem(QWidget):
 
                 if isinstance(value, dict):
                     kwargs_dict.update(value)
-            
+
                 else:
                     kwargs_dict.update(parameters_dict)
                     break
 
         return kwargs_dict
-            
+
 
     def createDictionaryWidget(self, arg_dict, runningItem):
         """
