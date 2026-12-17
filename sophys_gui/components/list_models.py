@@ -7,7 +7,7 @@ from qtpy.QtCore import Qt, QAbstractTableModel, QModelIndex, Slot, \
 from qtpy.QtGui import QBrush, QColor
 from qtpy.QtWidgets import QMainWindow, QLabel, QScrollArea, QApplication, QWidget, \
     QVBoxLayout, QHBoxLayout
-from sophys_gui.functions import getItemRecursively, addArgsToKwargs, addLineJumps, openYaml
+from sophys_gui.functions import getItemRecursively, addArgsToKwargs, addLineJumps, read_yaml_file
 from .form import SophysForm
 
 class ListModel(QAbstractTableModel):
@@ -27,7 +27,7 @@ class ListModel(QAbstractTableModel):
     def userRender(self, item: dict, user: str):
         """Renders the 'User' column items."""
         return str(user[0])
-    
+
     def changeParametersName(self, key, plan_name):
 
         plan_configuration = self.config.get(plan_name, {})
@@ -41,7 +41,7 @@ class ListModel(QAbstractTableModel):
 
                 if isinstance(value, dict):
                     kwargs_dict.update(value)
-            
+
                 else:
                     kwargs_dict.update(parameters_dict)
                     break
@@ -167,7 +167,7 @@ class ListModel(QAbstractTableModel):
         self.plan_items = plan_items
         self.row_count = row_count
         self.yml_file_path = yml_file_path
-        self.config = openYaml(self.yml_file_path)
+        self.config = read_yaml_file(self.yml_file_path)
         plan_changed.connect(self.onPlanListChanged)
         self.selected_rows = []
         isHistory = listId == "History"
@@ -175,7 +175,7 @@ class ListModel(QAbstractTableModel):
             self.columns = self.columns_history
         else:
             self.columns = self.columns_queue
-    
+
     def getColumns(self):
         return self.columns
 
@@ -213,7 +213,7 @@ class ListModel(QAbstractTableModel):
                 return QBrush(QColor(self.getBackgroundColor(row)))
             if role == Qt.DisplayRole:
                 name = getItemRecursively(item, column_spec[1])
-                      
+
                 if self.yml_file_path:
                     new_name = self.config.get(str(name), {}).get("name", name)
 
@@ -436,22 +436,22 @@ class QueueModel(ListModel):
     def add_plan_item(self):
         allowed_parameters, allowed_names = self.get_name_param_variables("plan")
         SophysForm(self._re_model.run_engine, "add_plan",
-            allowed_parameters, allowed_names, yml_file_path=self.yml_file_path, hasEnv=self.has_open_environment(), 
-            metadata_updater=self.global_metadata_updater, readingOrder=self.reading_order).exec()
+            allowed_parameters, allowed_names, yml_file_path=self.yml_file_path, environment_is_created=self.has_open_environment(),
+            metadata_updater=self.global_metadata_updater, reading_order=self.reading_order).exec()
 
     @Slot()
     def add_instruction_item(self):
         allowed_parameters, allowed_names = self.get_name_param_variables("instruction")
         SophysForm(self._re_model.run_engine, "add_instruction",
-            allowed_parameters, allowed_names, hasEnv=self.has_open_environment(), 
-            readingOrder=self.reading_order).exec()
+            allowed_parameters, allowed_names, environment_is_created=self.has_open_environment(),
+            reading_order=self.reading_order).exec()
 
     @Slot()
     def add_stop_queue(self):
         allowed_parameters, allowed_names = self.get_name_param_variables('instruction')
         form = SophysForm(
-            self._re_model.run_engine, "add_instruction", 
-            allowed_parameters, allowed_names, readingOrder=self.reading_order)
+            self._re_model.run_engine, "add_instruction",
+            allowed_parameters, allowed_names, reading_order=self.reading_order)
         form.addItemToQueue()
 
     @Slot()
@@ -460,7 +460,7 @@ class QueueModel(ListModel):
         item_type = self.get_item_type()
         allowed_parameters, allowed_names = self.get_name_param_variables(item_type)
         SophysForm(self._re_model.run_engine, "copy",
-            allowed_parameters, allowed_names, readingOrder=self.reading_order).exec()
+            allowed_parameters, allowed_names, reading_order=self.reading_order).exec()
 
     @Slot()
     def edit_queue_item(self):
@@ -468,4 +468,4 @@ class QueueModel(ListModel):
         item_type = self.get_item_type()
         allowed_parameters, allowed_names = self.get_name_param_variables(item_type)
         SophysForm(self._re_model.run_engine, "edit_"+item_type,
-            allowed_parameters, allowed_names, yml_file_path=self.yml_file_path,readingOrder=self.reading_order).exec()
+            allowed_parameters, allowed_names, yml_file_path=self.yml_file_path,reading_order=self.reading_order).exec()

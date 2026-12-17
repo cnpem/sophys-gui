@@ -1,3 +1,4 @@
+from typing import Any
 import qtawesome as qta
 import os as _os
 import yaml
@@ -128,10 +129,10 @@ def addLineJumps(message):
         newMsg += newLine
     return newMsg
 
-def openYaml(yml_file_path):
-    if yml_file_path:
-        with open(yml_file_path, "r") as f:
-                config = yaml.safe_load(f)
+def read_yaml_file(yml_file_path: str | None) -> dict[str, Any]:
+    if yml_file_path is None:
+        return {}
 
-        return config
-    return {}
+    with open(yml_file_path) as f:
+        config = yaml.safe_load(f)
+    return config
